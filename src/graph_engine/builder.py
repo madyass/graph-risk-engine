@@ -1,43 +1,41 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import ast
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
-
 import networkx as nx
 
 
 @dataclass(frozen=True)
 class CodeEntity:
-    """Kod tabanındaki fonksiyon, metot veya sınıf düğümü."""
-    node_id: str          # Örn: "requests/sessions.py::Session.request"
+    """Kod tabanındaki sınıf, fonksiyon veya metot düğümü."""
+    node_id: str
     file_path: str
     qualname: str
-    kind: str             # "function" | "method" | "class"
+    kind: str
     start_line: int
     end_line: int
     signature: str
     is_test: bool = False
+    bases: tuple[str, ...] = ()
     return_annotation: str | None = None
 
 
 class _RepositoryASTVisitor(ast.NodeVisitor):
-    """Tek bir Python dosyasından düğümleri, çağrıları ve veri akışını çıkarır."""
+    """Python dosyasından düğümleri, çağrıları, kalıtımı ve yönlü veri akışını çıkarır."""
 
     def __init__(self, rel_path: str, source: str) -> None:
         self.rel_path = rel_path
-        self.lines = source.splitlines()
         self.is_test_file = (
             Path(rel_path).name.startswith("test_")
             or Path(rel_path).name.endswith("_test.py")
             or "/tests/" in f"/{rel_path}/"
         )
         self.entities: list[CodeEntity] = []
-        self.raw_calls: list[tuple[str, str, int]] = []         # (caller_id, callee_name, lineno)
-        self.dataflow_pairs: list[tuple[str, str, str, int]] = []  # (producer_name, consumer_name, var_name, lineno)
-        self.attr_writes: list[tuple[str, str, int]] = []       # (writer_id, attr_name, lineno)
-        self.attr_reads: list[tuple[str, str, int]] = []        # (reader_id, attr_name, lineno)
+        self.raw_calls: list[tuple[str, str, int]] = []
+        self.dataflow_pairs: list[tuple[str, str, str, int]] = []
+        self.attr_writes: list[tuple[str, str, int]] = []
+        self.attr_reads: list[tuple[str, str, int]] = []
 
         self._class_stack: list[str] = []
         self._func_stack: list[str] = []
@@ -67,6 +65,7 @@ class _RepositoryASTVisitor(ast.NodeVisitor):
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         self._class_stack.append(node.name)
         qual = ".".join(self._class_stack)
+        bases = tuple(ast.unparse(b).split(".")[-1] for b in node.bases)
         self.entities.append(
             CodeEntity(
                 node_id=f"{self.rel_path}::{qual}",
@@ -75,8 +74,9 @@ class _RepositoryASTVisitor(ast.NodeVisitor):
                 kind="class",
                 start_line=node.lineno,
                 end_line=getattr(node, "end_lineno", node.lineno),
-                signature=f"class {node.name}",
+                signature=f"class {node.name}({', '.join(bases)})" if bases else f"class {node.name}",
                 is_test=self.is_test_file,
+                bases=bases,
             )
         )
         self.generic_visit(node)
@@ -118,7 +118,6 @@ class _RepositoryASTVisitor(ast.NodeVisitor):
     def visit_Assign(self, node: ast.Assign) -> None:
         scope_id = self._current_scope_id()
         if scope_id:
-            # 1. Dönüş değeri yakalama: x = producer_fn(...)
             if isinstance(node.value, ast.Call):
                 prod_name = self._extract_call_name(node.value)
                 if prod_name:
@@ -126,16 +125,18 @@ class _RepositoryASTVisitor(ast.NodeVisitor):
                         if isinstance(target, ast.Name):
                             self._var_producers[target.id] = prod_name
 
-            # 2. Paylaşılan nesne niteliği yazımı: self.attr = ...
-            for target in node.targets:
-                if (
-                    isinstance(target, ast.Attribute)
-                    and isinstance(target.value, ast.Name)
-                    and target.value.id == "self"
-                    and self._class_stack
-                ):
-                    shared_key = f"{self._class_stack[-1]}.{target.attr}"
-                    self.attr_writes.append((scope_id, shared_key, node.lineno))
+            # __init__ dışındaki gerçek durum mutasyonlarını (Writer) kaydet
+            is_init = self._func_stack and self._func_stack[-1] == "__init__"
+            if not is_init:
+                for target in node.targets:
+                    if (
+                        isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == "self"
+                        and self._class_stack
+                    ):
+                        shared_key = f"{self._class_stack[-1]}.{target.attr}"
+                        self.attr_writes.append((scope_id, shared_key, node.lineno))
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
@@ -156,8 +157,6 @@ class _RepositoryASTVisitor(ast.NodeVisitor):
         callee_name = self._extract_call_name(node)
         if scope_id and callee_name:
             self.raw_calls.append((scope_id, callee_name, node.lineno))
-
-            # Üretilen değişkenin başka bir fonksiyona argüman olarak aktarılması (Data-Flow)
             for arg in node.args:
                 if isinstance(arg, ast.Name) and arg.id in self._var_producers:
                     producer = self._var_producers[arg.id]
@@ -169,9 +168,11 @@ class _RepositoryASTVisitor(ast.NodeVisitor):
 @dataclass
 class MultiLayerCodeGraph:
     """
-    Seviye 1: CALLS (Çağrı Grafiği)
-    Seviye 2: + DATA_FLOW (Return->Arg ve Shared State bağımlılıkları)
-    Seviye 3: + TESTS & CHURN (Test kapsama bağları ve geçmiş hata sıklığı)
+    4 Seviyeli Kod Bağımlılık Grafiği:
+      - Level 1: CALLS (Çağrı Grafiği)
+      - Level 2: + DATA_FLOW (Yönlü Return->Arg ve Writer->Reader State akışı)
+      - Level 3: + INHERITS (Sınıf kalıtımı ve polimorfik metot override yayılımı)
+      - Level 4: + TESTS & CHURN (Test kapsama bağları ve tarihsel değişiklik sıklığı)
     """
     graph: nx.DiGraph = field(default_factory=nx.DiGraph)
     entities: dict[str, CodeEntity] = field(default_factory=dict)
@@ -183,6 +184,7 @@ class MultiLayerCodeGraph:
         cls,
         repo_dir: str | Path,
         include_dataflow: bool = True,
+        include_inheritance: bool = True,
         include_tests: bool = True,
         churn_counts: dict[str, int] | None = None,
     ) -> MultiLayerCodeGraph:
@@ -194,6 +196,7 @@ class MultiLayerCodeGraph:
         all_df: list[tuple[str, str, str, int]] = []
         writes_by_key: dict[str, list[tuple[str, int]]] = {}
         reads_by_key: dict[str, list[tuple[str, int]]] = {}
+        classes_by_name: dict[str, list[CodeEntity]] = {}
 
         for py_file in sorted(root.rglob("*.py")):
             rel = py_file.relative_to(root).as_posix()
@@ -213,6 +216,8 @@ class MultiLayerCodeGraph:
                 mcg.entities[ent.node_id] = ent
                 short = ent.qualname.split(".")[-1]
                 mcg.short_name_index.setdefault(short, []).append(ent.node_id)
+                if ent.kind == "class":
+                    classes_by_name.setdefault(short, []).append(ent)
                 mcg.graph.add_node(
                     ent.node_id,
                     file_path=ent.file_path,
@@ -232,7 +237,7 @@ class MultiLayerCodeGraph:
             for reader_id, key, ln in visitor.attr_reads:
                 reads_by_key.setdefault(key, []).append((reader_id, ln))
 
-        # Katman 1: CALLS ve Katman 3: TESTS kenarları
+        # Katman 1: CALLS ve Katman 4: TESTS
         for caller_id, callee_short, lineno in all_calls:
             caller_ent = mcg.entities.get(caller_id)
             if not caller_ent:
@@ -246,7 +251,7 @@ class MultiLayerCodeGraph:
                 elif not caller_ent.is_test:
                     mcg._add_typed_edge(caller_id, target_id, "CALLS", lineno=lineno)
 
-        # Katman 2: DATA_FLOW kenarları (Return->Arg + Shared Self State)
+        # Katman 2: Yönlü DATA_FLOW (Producer -> Consumer & Writer -> Reader)
         if include_dataflow:
             for prod_short, cons_short, var_name, lineno in all_df:
                 prod_ids = mcg.short_name_index.get(prod_short, [])[:3]
@@ -258,10 +263,40 @@ class MultiLayerCodeGraph:
 
             for shared_key, writers in writes_by_key.items():
                 readers = reads_by_key.get(shared_key, [])
-                for w_id, w_ln in writers:
+                for w_id, _ in writers:
                     for r_id, r_ln in readers:
                         if w_id != r_id and not mcg.entities[w_id].is_test and not mcg.entities[r_id].is_test:
                             mcg._add_typed_edge(w_id, r_id, "DATA_FLOW", lineno=r_ln, detail=f"state:{shared_key}")
+
+        # Katman 3: INHERITS & Method Override Propagation
+        if include_inheritance:
+            methods_by_class: dict[str, dict[str, str]] = {}
+            for ent in mcg.entities.values():
+                if ent.kind == "method" and "." in ent.qualname and not ent.is_test:
+                    cls_qual, meth_name = ent.qualname.rsplit(".", 1)
+                    cls_node_id = f"{ent.file_path}::{cls_qual}"
+                    methods_by_class.setdefault(cls_node_id, {})[meth_name] = ent.node_id
+
+            for sub_ent in mcg.entities.values():
+                if sub_ent.kind != "class" or sub_ent.is_test:
+                    continue
+                sub_methods = methods_by_class.get(sub_ent.node_id, {})
+                for base_short in sub_ent.bases:
+                    for base_ent in classes_by_name.get(base_short, []):
+                        if base_ent.node_id == sub_ent.node_id:
+                            continue
+                        base_methods = methods_by_class.get(base_ent.node_id, {})
+                        for meth_name, base_m_id in base_methods.items():
+                            if meth_name in sub_methods:
+                                sub_m_id = sub_methods[meth_name]
+                                # Üst sınıf metodu değişirse alt sınıf override'ı doğrudan etkilenir
+                                mcg._add_typed_edge(
+                                    sub_m_id,
+                                    base_m_id,
+                                    "INHERITS",
+                                    lineno=sub_ent.start_line,
+                                    detail=f"override:{meth_name}",
+                                )
 
         return mcg
 
@@ -269,7 +304,6 @@ class MultiLayerCodeGraph:
         candidates = self.short_name_index.get(callee_short, [])
         if not candidates:
             return []
-        # Önce aynı dosyadaki veya aynı sınıftaki hedeflere öncelik ver
         same_file = [c for c in candidates if self.entities[c].file_path == caller.file_path]
         if same_file:
             return same_file[:3]
