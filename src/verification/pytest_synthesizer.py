@@ -4,9 +4,11 @@ import ast
 import gc
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -40,10 +42,6 @@ class DifferentialTestVerdict:
 
 
 def reconstruct_before_after_from_diff(diff_text: str) -> tuple[str, str]:
-    """
-    Unified diff içinden bağlam satırları + (-) satırlarıyla BEFORE kodunu,
-    bağlam satırları + (+) satırlarıyla AFTER kodunu yeniden inşa eder.
-    """
     before_lines: list[str] = []
     after_lines: list[str] = []
 
@@ -59,14 +57,35 @@ def reconstruct_before_after_from_diff(diff_text: str) -> tuple[str, str]:
             before_lines.append(content)
             after_lines.append(content)
 
-    return "\n".join(before_lines), "\n".join(after_lines)
+    return textwrap.dedent("\n".join(before_lines)), textwrap.dedent("\n".join(after_lines))
 
 
-def extract_python_block(raw_output: str) -> str:
+def clean_and_repair_test(raw_output: str) -> str:
     cleaned = re.sub(r"<think>.*?</think>", "", raw_output, flags=re.DOTALL).strip()
     match = re.search(r"```(?:python)?\s*(.*?)```", cleaned, flags=re.DOTALL)
     code = match.group(1).strip() if match else cleaned
-    return code
+    code = re.sub(r"^```(?:python)?\s*", "", code)
+    code = re.sub(r"```\s*$", "", code).strip()
+
+    lines = code.splitlines()
+    while lines:
+        candidate = "\n".join(lines)
+        try:
+            ast.parse(candidate)
+            return candidate
+        except SyntaxError:
+            lines.pop()
+    return ""
+
+
+def extract_test_body_only(test_code: str) -> str:
+    tree = ast.parse(test_code)
+    lines = test_code.splitlines()
+    test_funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")]
+    if not test_funcs:
+        return test_code
+    fn = test_funcs[0]
+    return "\n".join(lines[fn.lineno - 1 : fn.end_lineno])
 
 
 class DifferentialPytestGate:
@@ -117,7 +136,7 @@ class DifferentialPytestGate:
         inputs = self.tokenizer(prompt_text, return_tensors="pt", truncation=True, max_length=2800).to(self.model.device)
         outputs = self.model.generate(
             **inputs,
-            max_new_tokens=360,
+            max_new_tokens=380,
             do_sample=False,
             pad_token_id=self.tokenizer.eos_token_id,
         )
@@ -128,31 +147,17 @@ class DifferentialPytestGate:
         gc.collect()
         torch.cuda.empty_cache()
 
-        return extract_python_block(raw_text)
+        return clean_and_repair_test(raw_text)
 
-    def _run_test_against_code(self, target_code: str, test_code: str) -> tuple[bool, str]:
-        """
-        Hedef kodu ve test kodunu izole bir geçici dizinde pytest ile çalıştırır.
-        Dönüş: (test_passed, log_output)
-        """
+    def _run_pytest_snippet(self, code_str: str) -> tuple[bool, str]:
+        try:
+            ast.parse(code_str)
+        except SyntaxError as exc:
+            return False, f"SyntaxError: {exc}"
+
         with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_path = Path(tmpdir)
-            combined = (
-                "import pytest\n"
-                "from typing import Any, Optional, List, Dict, Tuple, Union\n\n"
-                "# --- TARGET REVISION CODE ---\n"
-                f"{target_code}\n\n"
-                "# --- SYNTHESIZED WITNESS TEST ---\n"
-                f"{test_code}\n"
-            )
-            test_file = tmp_path / "test_witness_case.py"
-            test_file.write_text(combined, encoding="utf-8")
-
-            try:
-                ast.parse(combined)
-            except SyntaxError as exc:
-                return False, f"SyntaxError: {exc}"
-
+            test_file = Path(tmpdir) / "test_witness_case.py"
+            test_file.write_text(code_str, encoding="utf-8")
             try:
                 proc = subprocess.run(
                     [sys.executable, "-m", "pytest", "-q", "--tb=short", str(test_file)],
@@ -162,26 +167,57 @@ class DifferentialPytestGate:
                     timeout=5,
                 )
                 out = (proc.stdout + "\n" + proc.stderr).strip()
-                return (proc.returncode == 0), out[-400:]
+                return (proc.returncode == 0), out[-300:]
             except subprocess.TimeoutExpired:
                 return False, "TimeoutExpired (>5s)"
             except Exception as exc:
                 return False, f"ExecError: {exc}"
+
+    def _evaluate_candidate(self, before_code: str, after_code: str, repaired_test: str) -> tuple[str, str]:
+        if not repaired_test or "def test_" not in repaired_test:
+            return "INVALID_TEST_FILTERED", "No valid test_ function generated"
+
+        test_fn_only = extract_test_body_only(repaired_test)
+        header = (
+            "import pytest\n"
+            "from typing import Any, Optional, List, Dict, Tuple, Union\n"
+            "from unittest.mock import Mock, MagicMock\n\n"
+        )
+        before_script = f"{header}{before_code}\n\n{test_fn_only}\n"
+        after_script = f"{header}{after_code}\n\n{test_fn_only}\n"
+
+        # 1. Doğrudan BEFORE vs AFTER diferansiyel yürütme
+        before_ok, log_b = self._run_pytest_snippet(before_script)
+        if before_ok:
+            after_ok, log_a = self._run_pytest_snippet(after_script)
+            if not after_ok:
+                last_a = log_a.splitlines()[-1] if log_a else ""
+                return "VERIFIED_WITNESS", f"Diff-AST: PASSED on S_{{t-1}}, FAILED on S_t ({last_a})"
+            return "UNVERIFIED_CLEAN_PASS", "Diff-AST: Passed on both S_{t-1} and S_t"
+
+        # 2. Diff parçası eksik bağlamdan dolayı çalışmadıysa modelin kendi self-contained testini dene
+        sc_ok, log_sc = self._run_pytest_snippet(repaired_test)
+        if sc_ok:
+            return "UNVERIFIED_CLEAN_PASS", "Self-contained test passed without triggering regression"
+
+        last_b = log_b.splitlines()[-1] if log_b else ""
+        return "INVALID_TEST_FILTERED", f"Unresolved context on parent: {last_b}"
 
     def verify_dataset(
         self,
         samples: list[dict[str, Any]],
         preds: dict[str, ModelPrediction],
         cache_path: str = "data/differential_witness_verdicts.json",
+        drive_backup_dir: str = "/content/drive/MyDrive/graph-risk-engine-data",
     ) -> tuple[dict[str, ModelPrediction], list[DifferentialTestVerdict]]:
         updated_preds: dict[str, ModelPrediction] = {}
         verdicts: list[DifferentialTestVerdict] = []
         cache_file = Path(cache_path)
+        drive_dir = Path(drive_backup_dir)
         cached: dict[str, dict[str, Any]] = {}
 
         if cache_file.exists():
             cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            print(f"Önbellekten {len(cached)} diferansiyel test sonucu yüklendi.")
 
         high_risk_total = sum(1 for s in samples if preds[s["sample_id"]].risk_prob >= self.tau_low)
         processed_hr = 0
@@ -204,63 +240,44 @@ class DifferentialPytestGate:
                 continue
 
             processed_hr += 1
-            if sid in cached:
-                v = DifferentialTestVerdict(**cached[sid])
+            before_code, after_code = reconstruct_before_after_from_diff(sample.get("diff_text", ""))
+
+            if sid in cached and cached[sid].get("generated_test"):
+                repaired_test = clean_and_repair_test(cached[sid]["generated_test"])
             else:
-                before_code, after_code = reconstruct_before_after_from_diff(sample.get("diff_text", ""))
-                test_code = self.synthesize_test(
+                repaired_test = self.synthesize_test(
                     before_code=before_code,
                     after_code=after_code,
                     hypothesis=pred.failure_hypothesis,
                     graph_ctx=sample.get("graph_tree_context", ""),
                 )
 
-                before_ok, log_before = self._run_test_against_code(before_code, test_code)
-                if not before_ok:
-                    # Ebeveyn sürümde bile geçmeyen test geçersiz/halüsinasyonlu kabul edilir
-                    new_p = round(pred.risk_prob * self.attenuation, 4)
-                    v = DifferentialTestVerdict(
-                        sample_id=sid,
-                        status="INVALID_TEST_FILTERED",
-                        original_prob=pred.risk_prob,
-                        calibrated_prob=new_p,
-                        generated_test=test_code,
-                        execution_log=f"Failed on parent S_{{t-1}}: {log_before}",
-                    )
-                else:
-                    after_ok, log_after = self._run_test_against_code(after_code, test_code)
-                    if not after_ok:
-                        # Parent S_{t-1}'de GEÇTİ, PR S_t'de PATLADI -> KESİN KANIT!
-                        boosted = min(0.98, max(pred.risk_prob, 0.90))
-                        v = DifferentialTestVerdict(
-                            sample_id=sid,
-                            status="VERIFIED_WITNESS",
-                            original_prob=pred.risk_prob,
-                            calibrated_prob=boosted,
-                            generated_test=test_code,
-                            execution_log=f"PASSED on S_{{t-1}}, FAILED on S_t: {log_after}",
-                        )
-                    else:
-                        # İki sürümde de geçti -> Regresyon kanıtlanamadı, yanlış alarm bastırılır
-                        new_p = round(pred.risk_prob * self.attenuation, 4)
-                        v = DifferentialTestVerdict(
-                            sample_id=sid,
-                            status="UNVERIFIED_CLEAN_PASS",
-                            original_prob=pred.risk_prob,
-                            calibrated_prob=new_p,
-                            generated_test=test_code,
-                            execution_log="Passed on both S_{t-1} and S_t",
-                        )
+            status, ev = self._evaluate_candidate(before_code, after_code, repaired_test)
 
-                cached[sid] = v.__dict__
-                cache_file.write_text(json.dumps(cached, indent=2, ensure_ascii=False), encoding="utf-8")
+            if status == "VERIFIED_WITNESS":
+                cal_prob = min(0.98, max(pred.risk_prob, 0.90))
+            else:
+                cal_prob = round(pred.risk_prob * self.attenuation, 4)
 
-            prefix = "[VERIFIED-PYTEST]" if v.status == "VERIFIED_WITNESS" else f"[{v.status}]"
+            v = DifferentialTestVerdict(
+                sample_id=sid,
+                status=status,
+                original_prob=pred.risk_prob,
+                calibrated_prob=cal_prob,
+                generated_test=repaired_test,
+                execution_log=ev,
+            )
+
+            cached[sid] = v.__dict__
+            cache_file.write_text(json.dumps(cached, indent=2, ensure_ascii=False), encoding="utf-8")
+            if drive_dir.exists():
+                shutil.copy2(cache_file, drive_dir / cache_file.name)
+
             updated_preds[sid] = ModelPrediction(
                 sample_id=sid,
                 risk_prob=v.calibrated_prob,
                 suspected_nodes=pred.suspected_nodes,
-                failure_hypothesis=f"{prefix} {pred.failure_hypothesis}",
+                failure_hypothesis=f"[{v.status}] {pred.failure_hypothesis}",
             )
             verdicts.append(v)
 
